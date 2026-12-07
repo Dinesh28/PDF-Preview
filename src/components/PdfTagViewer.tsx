@@ -32,6 +32,8 @@ import { useAnnotationState } from '../hooks/useAnnotationState';
 import { fromPersistedAnnotation } from '../utils/annotationManager';
 import ParagraphToolbar from './ParagraphToolbar';
 import AnnotationPanel from './AnnotationPanel';
+import { usePdfOcr } from '../hooks/usePdfOcr';
+import type { OcrOptions, OcrProgress } from '../types/ocr';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = workerUrl;
 
@@ -39,9 +41,16 @@ const MIN_SCALE = 0.6;
 const MAX_SCALE = 2.4;
 const SCALE_STEP = 0.2;
 
-type PdfTagViewerProps = {
+export type PdfTagViewerProps = {
   fileUrl: string;
   annotations?: PdfAnnotation[];
+  enableOcr?: boolean;
+  ocrOptions?: OcrOptions;
+  onOcrStart?: () => void;
+  onOcrProgress?: (progress: OcrProgress) => void;
+  onOcrComplete?: () => void;
+  onOcrError?: (error: Error, page?: number) => void;
+  onAnnotationsChange?: (annotations: PdfAnnotation[]) => void;
 };
 
 function computeMatchRect(
@@ -108,6 +117,13 @@ function computeMatchRect(
 export default function PdfTagViewer({
   fileUrl,
   annotations = [],
+  enableOcr = false,
+  ocrOptions,
+  onOcrStart,
+  onOcrProgress,
+  onOcrComplete,
+  onOcrError,
+  onAnnotationsChange,
 }: PdfTagViewerProps) {
   const [pdfDoc, setPdfDoc] =
     useState<pdfjsLib.PDFDocumentProxy | null>(null);
@@ -152,7 +168,26 @@ export default function PdfTagViewer({
     useRef<Map<number, pdfjsLib.PageViewport>>(new Map());
 
   const textLayerRefs = useRef<Map<number, any>>(new Map());
+  const renderTasksRef = useRef<
+    Map<number, ReturnType<pdfjsLib.PDFPageProxy['render']>>
+  >(new Map());
+  const renderPromisesRef = useRef<Map<number, Promise<void>>>(new Map());
+  const pageRenderGenerationRef = useRef<Map<number, number>>(new Map());
+  const activePageNumbersRef = useRef<Set<number>>(new Set());
   const loadedAnnotationKeyRef = useRef<string>('');
+  const [visiblePages, setVisiblePages] = useState<number[]>([]);
+
+  const ocr = usePdfOcr({
+    enabled: enableOcr,
+    fileUrl,
+    pdfDoc,
+    options: ocrOptions,
+    visiblePages,
+    onStart: onOcrStart,
+    onProgress: onOcrProgress,
+    onComplete: onOcrComplete,
+    onError: onOcrError,
+  });
 
   const pages = useMemo(
     () => Array.from({ length: pageCount }, (_, i) => i + 1),
@@ -185,6 +220,7 @@ export default function PdfTagViewer({
         const loadingTask = pdfjsLib.getDocument({
           url: fileUrl,
           useSystemFonts: true,
+          wasmUrl: new URL('./pdfjs-wasm/', document.baseURI).href,
         });
 
         const doc = await loadingTask.promise;
@@ -224,7 +260,12 @@ export default function PdfTagViewer({
    * RENDER PAGE
    */
   const renderTextLayer = useCallback(
-    async (pageNumber: number, page: pdfjsLib.PDFPageProxy, viewport: pdfjsLib.PageViewport) => {
+    async (
+      pageNumber: number,
+      page: pdfjsLib.PDFPageProxy,
+      viewport: pdfjsLib.PageViewport,
+      generation: number,
+    ) => {
       const pageContainer = pageRefs.current.get(pageNumber);
       if (!pageContainer) return;
 
@@ -246,6 +287,14 @@ export default function PdfTagViewer({
       textLayerDiv.style.userSelect = 'text';
 
       const textContent = await page.getTextContent();
+      if (pageRenderGenerationRef.current.get(pageNumber) !== generation) {
+        return;
+      }
+
+      if (textContent.items.length === 0) {
+        return;
+      }
+
       const textLayer = new (pdfjsLib as any).TextLayer({
         textContentSource: textContent,
         container: textLayerDiv,
@@ -255,6 +304,10 @@ export default function PdfTagViewer({
       textLayerRefs.current.set(pageNumber, textLayer);
 
       await textLayer.render();
+      if (pageRenderGenerationRef.current.get(pageNumber) !== generation) {
+        return;
+      }
+
       textLayer.textDivs?.forEach((div: HTMLElement, index: number) => {
         if (div instanceof HTMLElement) {
           div.dataset.spanIndex = String(index);
@@ -265,15 +318,34 @@ export default function PdfTagViewer({
   );
 
   const renderPage = useCallback(
-    async (pageNumber: number) => {
+    async (pageNumber: number, generation: number) => {
       if (!pdfDoc) return;
+
+      const previousRender = renderPromisesRef.current.get(pageNumber);
+      if (previousRender) {
+        await previousRender;
+      }
+
+      if (
+        pageRenderGenerationRef.current.get(pageNumber) !== generation ||
+        !activePageNumbersRef.current.has(pageNumber)
+      ) {
+        return;
+      }
 
       const canvas = canvasRefs.current.get(pageNumber);
 
       if (!canvas) return;
 
-      try {
+      const renderPromise = (async () => {
         const page = await pdfDoc.getPage(pageNumber);
+
+        if (
+          pageRenderGenerationRef.current.get(pageNumber) !== generation ||
+          !activePageNumbersRef.current.has(pageNumber)
+        ) {
+          return;
+        }
 
         const viewport = page.getViewport({ scale });
 
@@ -283,7 +355,7 @@ export default function PdfTagViewer({
 
         if (!ctx) return;
 
-        const pixelRatio = window.devicePixelRatio || 1;
+        const pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
 
         canvas.width = Math.floor(viewport.width * pixelRatio);
 
@@ -294,7 +366,7 @@ export default function PdfTagViewer({
 
         ctx.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
 
-        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        ctx.clearRect(0, 0, viewport.width, viewport.height);
 
         const renderContext = {
           canvas,
@@ -302,39 +374,228 @@ export default function PdfTagViewer({
           viewport,
         };
 
-        await Promise.all([
-          page.render(renderContext).promise,
-          renderTextLayer(pageNumber, page, viewport),
-        ]);
-      } catch (err) {
-        console.error(`Failed to render page ${pageNumber}`, err);
+        const renderTask = page.render(renderContext);
+        renderTasksRef.current.set(pageNumber, renderTask);
+
+        try {
+          await renderTask.promise;
+        } finally {
+          if (renderTasksRef.current.get(pageNumber) === renderTask) {
+            renderTasksRef.current.delete(pageNumber);
+          }
+        }
+      })();
+
+      renderPromisesRef.current.set(pageNumber, renderPromise);
+
+      try {
+        await renderPromise;
+      } catch (err: any) {
+        if (
+          err?.name !== 'RenderingCancelledException' &&
+          pageRenderGenerationRef.current.get(pageNumber) === generation
+        ) {
+          console.error(`Failed to render page ${pageNumber}`, err);
+          setError(`Failed to render page ${pageNumber}: ${String(err?.message ?? err)}`);
+        }
+      } finally {
+        if (renderPromisesRef.current.get(pageNumber) === renderPromise) {
+          renderPromisesRef.current.delete(pageNumber);
+        }
+
+        if (!activePageNumbersRef.current.has(pageNumber)) {
+          const currentCanvas = canvasRefs.current.get(pageNumber);
+          if (currentCanvas) {
+            currentCanvas.width = 0;
+            currentCanvas.height = 0;
+          }
+        }
       }
     },
-    [pdfDoc, renderTextLayer, scale],
+    [pdfDoc, scale],
   );
 
   /*
-   * INITIAL RENDER
+   * RENDER VISIBLE PAGES
    */
   useEffect(() => {
     if (!pdfDoc || !pageCount || pdfLoading) return;
 
+    const activatePage = (pageNumber: number) => {
+      if (activePageNumbersRef.current.has(pageNumber)) return;
+
+      activePageNumbersRef.current.add(pageNumber);
+      setVisiblePages((previous) =>
+        previous.includes(pageNumber)
+          ? previous
+          : [...previous, pageNumber].sort((a, b) => a - b),
+      );
+      const generation =
+        (pageRenderGenerationRef.current.get(pageNumber) ?? 0) + 1;
+      pageRenderGenerationRef.current.set(pageNumber, generation);
+
+      void renderPage(pageNumber, generation);
+
+      void (async () => {
+        const page = await pdfDoc.getPage(pageNumber);
+        if (
+          pageRenderGenerationRef.current.get(pageNumber) !== generation ||
+          !activePageNumbersRef.current.has(pageNumber)
+        ) {
+          return;
+        }
+        const viewport = page.getViewport({ scale });
+        await renderTextLayer(pageNumber, page, viewport, generation);
+      })().catch((err: any) => {
+        if (
+          err?.name !== 'RenderingCancelledException' &&
+          pageRenderGenerationRef.current.get(pageNumber) === generation
+        ) {
+          console.error(`Failed to render text layer for page ${pageNumber}`, err);
+        }
+      });
+    };
+
+    const releasePage = (pageNumber: number) => {
+      if (!activePageNumbersRef.current.delete(pageNumber)) return;
+      setVisiblePages((previous) =>
+        previous.filter((number) => number !== pageNumber),
+      );
+
+      pageRenderGenerationRef.current.set(
+        pageNumber,
+        (pageRenderGenerationRef.current.get(pageNumber) ?? 0) + 1,
+      );
+      renderTasksRef.current.get(pageNumber)?.cancel();
+      textLayerRefs.current.get(pageNumber)?.cancel?.();
+      textLayerRefs.current.delete(pageNumber);
+
+      const pageContainer = pageRefs.current.get(pageNumber);
+      pageContainer?.querySelector('.pdf-text-layer')?.replaceChildren();
+
+      if (!renderPromisesRef.current.has(pageNumber)) {
+        const canvas = canvasRefs.current.get(pageNumber);
+        if (canvas) {
+          canvas.width = 0;
+          canvas.height = 0;
+        }
+      }
+    };
+
+    let observer: IntersectionObserver | null = null;
+    const viewer = viewerRef.current;
+
+    if (viewer && typeof IntersectionObserver !== 'undefined') {
+      observer = new IntersectionObserver(
+        (entries) => {
+          entries.forEach((entry) => {
+            const pageNumber = Number(
+              (entry.target as HTMLElement).dataset.pageNumber,
+            );
+            if (!pageNumber) return;
+            if (entry.isIntersecting) {
+              activatePage(pageNumber);
+            } else {
+              releasePage(pageNumber);
+            }
+          });
+        },
+        { root: viewer, rootMargin: '100% 0px' },
+      );
+
+      pages.forEach((pageNumber) => {
+        const pageElement = pageRefs.current.get(pageNumber);
+        if (pageElement) observer?.observe(pageElement);
+      });
+    } else {
+      pages.forEach(activatePage);
+    }
+
+    return () => {
+      observer?.disconnect();
+      activePageNumbersRef.current.clear();
+      pages.forEach((pageNumber) => {
+        pageRenderGenerationRef.current.set(
+          pageNumber,
+          (pageRenderGenerationRef.current.get(pageNumber) ?? 0) + 1,
+        );
+        renderTasksRef.current.get(pageNumber)?.cancel();
+        textLayerRefs.current.get(pageNumber)?.cancel?.();
+        textLayerRefs.current.delete(pageNumber);
+
+        if (!renderPromisesRef.current.has(pageNumber)) {
+          const canvas = canvasRefs.current.get(pageNumber);
+          if (canvas) {
+            canvas.width = 0;
+            canvas.height = 0;
+          }
+        }
+      });
+    };
+  }, [
+    pdfDoc,
+    pageCount,
+    pages,
+    renderPage,
+    renderTextLayer,
+    pdfLoading,
+    scale,
+  ]);
+
+  useEffect(() => {
+    if (!enableOcr || !pdfDoc) return;
+
     let cancelled = false;
 
-    requestAnimationFrame(() => {
-      requestAnimationFrame(() => {
+    void (async () => {
+      for (const [pageKey, result] of Object.entries(ocr.results)) {
         if (cancelled) return;
+        const pageNumber = Number(pageKey);
+        const classification = ocr.classifications[pageNumber];
+        if (
+          !result ||
+          classification === 'NATIVE_TEXT' ||
+          classification === 'MIXED'
+        ) {
+          continue;
+        }
 
-        pages.forEach((pageNumber) => {
-          renderPage(pageNumber).catch(console.error);
+        const pageContainer = pageRefs.current.get(pageNumber);
+        const textLayer = pageContainer?.querySelector(
+          '.pdf-text-layer',
+        ) as HTMLDivElement | null;
+        if (!textLayer) continue;
+
+        const page = await pdfDoc.getPage(pageNumber);
+        const viewport = page.getViewport({ scale });
+        textLayer.replaceChildren();
+        textLayer.style.setProperty('--total-scale-factor', `${viewport.scale}`);
+
+        result.words.forEach((word, wordIndex) => {
+          if (!word.text) return;
+          const span = document.createElement('span');
+          span.dataset.spanIndex = String(wordIndex);
+          span.dataset.ocrWordId = word.id;
+          span.textContent = word.text;
+          span.style.position = 'absolute';
+          span.style.left = `${word.bounds.left * viewport.width}px`;
+          span.style.top = `${word.bounds.top * viewport.height}px`;
+          span.style.width = `${Math.max(1, word.bounds.width * viewport.width)}px`;
+          span.style.height = `${Math.max(1, word.bounds.height * viewport.height)}px`;
+          span.style.whiteSpace = 'pre';
+          span.style.fontSize = `${Math.max(8, word.bounds.height * viewport.height)}px`;
+          span.style.lineHeight = '1';
+          span.style.userSelect = 'text';
+          span.style.cursor = 'text';
+          textLayer.appendChild(span);
         });
-      });
-    });
+      }
+    })();
 
     return () => {
       cancelled = true;
     };
-  }, [pdfDoc, pageCount, pages, renderPage, pdfLoading]);
+  }, [enableOcr, ocr.classifications, ocr.results, pdfDoc, scale]);
 
   /*
    * DETECT TAGS
@@ -430,6 +691,68 @@ export default function PdfTagViewer({
               );
             }
           }
+
+          const ocrResult = ocr.results[pageNumber];
+          const ocrClassification = ocr.classifications[pageNumber];
+          if (
+            enableOcr &&
+            ocrResult &&
+            ocrClassification &&
+            ocrClassification !== 'NATIVE_TEXT' &&
+            ocrClassification !== 'MIXED'
+          ) {
+            const ocrMatches = findPhraseBounds(
+              annotation.text,
+              ocrResult.words.map((word) => ({ str: word.text })),
+            );
+
+            for (const match of ocrMatches) {
+              const selectedWords = ocrResult.words.slice(
+                match.startSpanIndex,
+                match.endSpanIndex + 1,
+              );
+              if (!selectedWords.length) continue;
+
+              const boxes = selectedWords.map((word) => ({
+                left: word.bounds.left * viewport.width,
+                top: word.bounds.top * viewport.height,
+                right: (word.bounds.left + word.bounds.width) * viewport.width,
+                bottom: (word.bounds.top + word.bounds.height) * viewport.height,
+              }));
+              const left = Math.min(...boxes.map((box) => box.left));
+              const top = Math.min(...boxes.map((box) => box.top));
+              const right = Math.max(...boxes.map((box) => box.right));
+              const bottom = Math.max(...boxes.map((box) => box.bottom));
+              const matchId =
+                annotation.id ??
+                `ocr-${ocrResult.documentHash}-${pageNumber}-${match.startSpanIndex}-${match.endSpanIndex}`;
+
+              matches.push({
+                id: matchId,
+                page: pageNumber,
+                annotationType: annotation.type,
+                annotationText: annotation.text,
+                startSpanIndex: match.startSpanIndex,
+                endSpanIndex: match.endSpanIndex,
+              });
+              reconstructedAnnotations.push(
+                fromPersistedAnnotation(
+                  annotation,
+                  {
+                    left: left - 2,
+                    top,
+                    width: right - left + 4,
+                    height: bottom - top + 4,
+                  },
+                  Array.from(
+                    { length: match.endSpanIndex - match.startSpanIndex + 1 },
+                    (_, index) => match.startSpanIndex + index,
+                  ),
+                  matchId,
+                ),
+              );
+            }
+          }
         }
       }
 
@@ -437,7 +760,12 @@ export default function PdfTagViewer({
       const annotationKey = JSON.stringify({
         fileUrl,
         annotations,
-        scale
+        scale,
+        ocrDocumentHash: ocr.documentHash,
+        ocrResults: Object.values(ocr.results).map((result) => ({
+          pageNumber: result.pageNumber,
+          text: result.text,
+        })),
       });
 
       if (loadedAnnotationKeyRef.current !== annotationKey) {
@@ -445,8 +773,20 @@ export default function PdfTagViewer({
         setAnnotations(reconstructedAnnotations);
       }
     },
-    [annotations, fileUrl, scale, setAnnotations],
+    [annotations, enableOcr, fileUrl, ocr.classifications, ocr.documentHash, ocr.results, scale, setAnnotations],
   );
+
+  useEffect(() => {
+    if (!onAnnotationsChange) return;
+    onAnnotationsChange(
+      annotationState.userAnnotations.map((annotation) => ({
+        id: annotation.id,
+        page: annotation.page,
+        text: annotation.text,
+        type: annotation.type,
+      })),
+    );
+  }, [annotationState.userAnnotations, onAnnotationsChange]);
 
   /*
    * RUN DETECTION
@@ -1075,6 +1415,14 @@ export default function PdfTagViewer({
             Detecting tags...
           </Typography>
         ) : null}
+
+        {enableOcr && ocr.progress.requiredPages > 0 ? (
+          <Typography variant="body2" color="text.secondary">
+            {ocr.progress.completedPages === ocr.progress.requiredPages
+              ? 'OCR complete'
+              : `Recognizing text: ${ocr.progress.completedPages} of ${ocr.progress.requiredPages} pages`}
+          </Typography>
+        ) : null}
       </Box>
 
       {/* Error */}
@@ -1146,7 +1494,9 @@ export default function PdfTagViewer({
                       justifyContent: 'center',
                     }}
                   >
-                    <Box sx={{ position: 'relative' }} 
+                    <Box
+                      data-page-number={pageNumber}
+                      sx={{ position: 'relative' }}
                       ref={(element: HTMLDivElement | null) => {
                       if (element) {
                         pageRefs.current.set(pageNumber, element);

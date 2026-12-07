@@ -1,9 +1,62 @@
 import path from 'path';
-import { defineConfig } from 'vite';
+import { readFileSync, readdirSync } from 'node:fs';
+import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 
+const pdfjsWasmDirectory = path.resolve(
+  __dirname,
+  'node_modules/pdfjs-dist/wasm',
+);
+const pdfjsWasmFiles = readdirSync(pdfjsWasmDirectory);
+
+const pdfjsWasmAssets: Plugin = {
+  name: 'pdfjs-wasm-assets',
+  configureServer(server) {
+    server.middlewares.use('/pdfjs-wasm', (request, response, next) => {
+      const fileName = new URL(
+        request.url ?? '',
+        'http://localhost',
+      ).pathname.slice(1);
+
+      if (!pdfjsWasmFiles.includes(fileName)) {
+        next();
+        return;
+      }
+
+      response.setHeader(
+        'Content-Type',
+        fileName.endsWith('.wasm') ? 'application/wasm' : 'text/javascript',
+      );
+      response.end(
+        readFileSync(path.join(pdfjsWasmDirectory, fileName)),
+      );
+    });
+  },
+  generateBundle() {
+    pdfjsWasmFiles.forEach((fileName) => {
+      this.emitFile({
+        type: 'asset',
+        fileName: `pdfjs-wasm/${fileName}`,
+        source: readFileSync(path.join(pdfjsWasmDirectory, fileName)),
+      });
+    });
+  },
+};
+
 export default defineConfig({
-  plugins: [react()],
+  resolve: {
+    alias: {
+      '@scribe.js/canvas': path.resolve(
+        __dirname,
+        'src/vendor/browserCanvasShim.ts',
+      ),
+      '@scribe.js/canvas-linux-x64-gnu': path.resolve(
+        __dirname,
+        'src/vendor/browserCanvasShim.ts',
+      ),
+    },
+  },
+  plugins: [react(), pdfjsWasmAssets],
   server: {
     port: 4173,
   },
@@ -22,6 +75,7 @@ export default defineConfig({
         '@mui/icons-material',
         '@emotion/react',
         '@emotion/styled',
+        'scribe.js-ocr',
       ],
       output: {
         globals: {

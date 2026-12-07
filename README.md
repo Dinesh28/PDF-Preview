@@ -30,3 +30,33 @@ export default function App() {
   );
 }
 ```
+
+## Optional OCR
+
+OCR is disabled by default and can be enabled per viewer:
+
+```tsx
+<PdfTagViewer
+  fileUrl="/documents/sample.pdf"
+  annotations={annotations}
+  enableOcr
+  ocrOptions={{
+    languages: ['eng'],
+    dpi: 300,
+    maxWorkers: 1,
+    enableCache: true,
+    processingMode: 'visible-pages',
+    tenantId: 'customer-123',
+  }}
+/>
+```
+
+The implementation uses Scribe.js 0.18.3 with a custom selectable word layer. OCR runs only
+for pages classified as needing OCR; native PDF.js text layers remain unchanged. Recognized
+pages are cached in IndexedDB using a SHA-256 document fingerprint, OCR configuration, page
+number, and optional tenant isolation key. Set `enableCache: false` to disable persistent OCR
+data.
+
+The English `eng.traineddata.gz` model is included in this package's `dist/tessdata` public
+assets and served from `/tessdata/` by default. Applications using additional languages must
+provide matching self-hosted `.traineddata.gz` assets and set `ocrOptions.languagePath`.

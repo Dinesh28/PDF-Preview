@@ -25,7 +25,8 @@
     "react-dom": "^18.3.1"
   },
   "dependencies": {
-    "pdfjs-dist": "^5.7.284"
+    "pdfjs-dist": "^5.7.284",
+    "scribe.js-ocr": "^0.18.3"
   },
   "devDependencies": {
     "@emotion/react": "^11.13.2",
