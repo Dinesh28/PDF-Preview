@@ -44,6 +44,9 @@ const pdfjsWasmAssets: Plugin = {
 };
 
 export default defineConfig({
+  optimizeDeps: {
+    exclude: ['scribe.js-ocr'],
+  },
   resolve: {
     alias: {
       '@scribe.js/canvas': path.resolve(

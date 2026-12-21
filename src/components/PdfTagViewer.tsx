@@ -33,7 +33,7 @@ import { fromPersistedAnnotation } from '../utils/annotationManager';
 import ParagraphToolbar from './ParagraphToolbar';
 import AnnotationPanel from './AnnotationPanel';
 import { usePdfOcr } from '../hooks/usePdfOcr';
-import type { OcrOptions, OcrProgress } from '../types/ocr';
+import type { OcrOptions, OcrPageResult, OcrProgress } from '../types/ocr';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = workerUrl;
 
@@ -148,12 +148,15 @@ export default function PdfTagViewer({
   const [selectedAnnotationId, setSelectedAnnotationId] = useState<
     string | null
   >(null);
+  const selectedRangeRef = useRef<Range | null>(null);
 
   const [pageTextItemsState, setPageTextItemsState] =
     useState<Record<number, TextItemWithIndex[]>>({});
 
   const annotationState = useAnnotationState();
   const setAnnotations = annotationState.setAnnotations;
+  const userAnnotationsRef = useRef(annotationState.userAnnotations);
+  userAnnotationsRef.current = annotationState.userAnnotations;
 
   const viewerRef = useRef<HTMLDivElement | null>(null);
 
@@ -168,6 +171,10 @@ export default function PdfTagViewer({
     useRef<Map<number, pdfjsLib.PageViewport>>(new Map());
 
   const textLayerRefs = useRef<Map<number, any>>(new Map());
+  const textLayerReadyGenerationRef = useRef<Map<number, number>>(new Map());
+  const renderedOcrLayerRef = useRef<
+    Map<number, { result: OcrPageResult; generation: number; scale: number }>
+  >(new Map());
   const renderTasksRef = useRef<
     Map<number, ReturnType<pdfjsLib.PDFPageProxy['render']>>
   >(new Map());
@@ -175,6 +182,8 @@ export default function PdfTagViewer({
   const pageRenderGenerationRef = useRef<Map<number, number>>(new Map());
   const activePageNumbersRef = useRef<Set<number>>(new Set());
   const loadedAnnotationKeyRef = useRef<string>('');
+  const generatedAnnotationIdsRef = useRef<Set<string>>(new Set());
+  const annotationFileUrlRef = useRef(fileUrl);
   const [visiblePages, setVisiblePages] = useState<number[]>([]);
 
   const ocr = usePdfOcr({
@@ -188,6 +197,17 @@ export default function PdfTagViewer({
     onComplete: onOcrComplete,
     onError: onOcrError,
   });
+
+  const ocrLayerDataRef = useRef({
+    enabled: enableOcr,
+    classifications: ocr.classifications,
+    results: ocr.results,
+  });
+  ocrLayerDataRef.current = {
+    enabled: enableOcr,
+    classifications: ocr.classifications,
+    results: ocr.results,
+  };
 
   const pages = useMemo(
     () => Array.from({ length: pageCount }, (_, i) => i + 1),
@@ -317,6 +337,97 @@ export default function PdfTagViewer({
     [],
   );
 
+  const renderOcrTextLayer = useCallback(
+    async (pageNumber: number, expectedGeneration?: number) => {
+      const generation =
+        expectedGeneration ??
+        pageRenderGenerationRef.current.get(pageNumber);
+      if (
+        !pdfDoc ||
+        generation === undefined ||
+        pageRenderGenerationRef.current.get(pageNumber) !== generation ||
+        !activePageNumbersRef.current.has(pageNumber) ||
+        textLayerReadyGenerationRef.current.get(pageNumber) !== generation
+      ) {
+        return;
+      }
+
+      const { enabled, classifications, results } = ocrLayerDataRef.current;
+      const result = results[pageNumber];
+      const classification = classifications[pageNumber];
+      if (
+        !enabled ||
+        !result ||
+        classification === 'NATIVE_TEXT' ||
+        classification === 'MIXED'
+      ) {
+        return;
+      }
+      const previousRender = renderedOcrLayerRef.current.get(pageNumber);
+      if (
+        previousRender?.result === result &&
+        previousRender.generation === generation &&
+        previousRender.scale === scale
+      ) {
+        return;
+      }
+
+      const pageContainer = pageRefs.current.get(pageNumber);
+      const textLayer = pageContainer?.querySelector(
+        '.pdf-text-layer',
+      ) as HTMLDivElement | null;
+      if (!textLayer) return;
+
+      const page = await pdfDoc.getPage(pageNumber);
+      if (
+        pageRenderGenerationRef.current.get(pageNumber) !== generation ||
+        !activePageNumbersRef.current.has(pageNumber) ||
+        textLayerReadyGenerationRef.current.get(pageNumber) !== generation ||
+        ocrLayerDataRef.current.results[pageNumber] !== result
+      ) {
+        return;
+      }
+
+      const latestRender = renderedOcrLayerRef.current.get(pageNumber);
+      if (
+        latestRender?.result === result &&
+        latestRender.generation === generation &&
+        latestRender.scale === scale
+      ) {
+        return;
+      }
+
+      const viewport = page.getViewport({ scale });
+      textLayer.replaceChildren();
+      textLayer.style.setProperty('--total-scale-factor', `${viewport.scale}`);
+
+      result.words.forEach((word, wordIndex) => {
+        if (!word.text) return;
+        const span = document.createElement('span');
+        span.dataset.spanIndex = String(wordIndex);
+        span.dataset.ocrWordId = word.id;
+        span.textContent = word.text;
+        span.style.position = 'absolute';
+        span.style.left = `${word.bounds.left * viewport.width}px`;
+        span.style.top = `${word.bounds.top * viewport.height}px`;
+        span.style.width = `${Math.max(1, word.bounds.width * viewport.width)}px`;
+        span.style.height = `${Math.max(1, word.bounds.height * viewport.height)}px`;
+        span.style.whiteSpace = 'pre';
+        span.style.fontSize = `${Math.max(8, word.bounds.height * viewport.height)}px`;
+        span.style.lineHeight = '1';
+        span.style.userSelect = 'text';
+        span.style.cursor = 'text';
+        textLayer.appendChild(span);
+      });
+      renderedOcrLayerRef.current.set(pageNumber, {
+        result,
+        generation,
+        scale,
+      });
+    },
+    [pdfDoc, scale],
+  );
+
   const renderPage = useCallback(
     async (pageNumber: number, generation: number) => {
       if (!pdfDoc) return;
@@ -433,6 +544,8 @@ export default function PdfTagViewer({
       const generation =
         (pageRenderGenerationRef.current.get(pageNumber) ?? 0) + 1;
       pageRenderGenerationRef.current.set(pageNumber, generation);
+      renderedOcrLayerRef.current.delete(pageNumber);
+      textLayerReadyGenerationRef.current.delete(pageNumber);
 
       void renderPage(pageNumber, generation);
 
@@ -446,6 +559,14 @@ export default function PdfTagViewer({
         }
         const viewport = page.getViewport({ scale });
         await renderTextLayer(pageNumber, page, viewport, generation);
+        if (
+          pageRenderGenerationRef.current.get(pageNumber) !== generation ||
+          !activePageNumbersRef.current.has(pageNumber)
+        ) {
+          return;
+        }
+        textLayerReadyGenerationRef.current.set(pageNumber, generation);
+        await renderOcrTextLayer(pageNumber, generation);
       })().catch((err: any) => {
         if (
           err?.name !== 'RenderingCancelledException' &&
@@ -466,6 +587,8 @@ export default function PdfTagViewer({
         pageNumber,
         (pageRenderGenerationRef.current.get(pageNumber) ?? 0) + 1,
       );
+      textLayerReadyGenerationRef.current.delete(pageNumber);
+      renderedOcrLayerRef.current.delete(pageNumber);
       renderTasksRef.current.get(pageNumber)?.cancel();
       textLayerRefs.current.get(pageNumber)?.cancel?.();
       textLayerRefs.current.delete(pageNumber);
@@ -519,6 +642,8 @@ export default function PdfTagViewer({
           pageNumber,
           (pageRenderGenerationRef.current.get(pageNumber) ?? 0) + 1,
         );
+        textLayerReadyGenerationRef.current.delete(pageNumber);
+        renderedOcrLayerRef.current.delete(pageNumber);
         renderTasksRef.current.get(pageNumber)?.cancel();
         textLayerRefs.current.get(pageNumber)?.cancel?.();
         textLayerRefs.current.delete(pageNumber);
@@ -538,64 +663,26 @@ export default function PdfTagViewer({
     pages,
     renderPage,
     renderTextLayer,
+    renderOcrTextLayer,
     pdfLoading,
     scale,
   ]);
 
   useEffect(() => {
     if (!enableOcr || !pdfDoc) return;
-
-    let cancelled = false;
-
-    void (async () => {
-      for (const [pageKey, result] of Object.entries(ocr.results)) {
-        if (cancelled) return;
-        const pageNumber = Number(pageKey);
-        const classification = ocr.classifications[pageNumber];
-        if (
-          !result ||
-          classification === 'NATIVE_TEXT' ||
-          classification === 'MIXED'
-        ) {
-          continue;
-        }
-
-        const pageContainer = pageRefs.current.get(pageNumber);
-        const textLayer = pageContainer?.querySelector(
-          '.pdf-text-layer',
-        ) as HTMLDivElement | null;
-        if (!textLayer) continue;
-
-        const page = await pdfDoc.getPage(pageNumber);
-        const viewport = page.getViewport({ scale });
-        textLayer.replaceChildren();
-        textLayer.style.setProperty('--total-scale-factor', `${viewport.scale}`);
-
-        result.words.forEach((word, wordIndex) => {
-          if (!word.text) return;
-          const span = document.createElement('span');
-          span.dataset.spanIndex = String(wordIndex);
-          span.dataset.ocrWordId = word.id;
-          span.textContent = word.text;
-          span.style.position = 'absolute';
-          span.style.left = `${word.bounds.left * viewport.width}px`;
-          span.style.top = `${word.bounds.top * viewport.height}px`;
-          span.style.width = `${Math.max(1, word.bounds.width * viewport.width)}px`;
-          span.style.height = `${Math.max(1, word.bounds.height * viewport.height)}px`;
-          span.style.whiteSpace = 'pre';
-          span.style.fontSize = `${Math.max(8, word.bounds.height * viewport.height)}px`;
-          span.style.lineHeight = '1';
-          span.style.userSelect = 'text';
-          span.style.cursor = 'text';
-          textLayer.appendChild(span);
-        });
-      }
-    })();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [enableOcr, ocr.classifications, ocr.results, pdfDoc, scale]);
+    visiblePages.forEach((pageNumber) => {
+      void renderOcrTextLayer(pageNumber).catch((err: unknown) => {
+        console.error(`Failed to render OCR text layer for page ${pageNumber}`, err);
+      });
+    });
+  }, [
+    enableOcr,
+    ocr.classifications,
+    ocr.results,
+    pdfDoc,
+    renderOcrTextLayer,
+    visiblePages,
+  ]);
 
   /*
    * DETECT TAGS
@@ -770,7 +857,21 @@ export default function PdfTagViewer({
 
       if (loadedAnnotationKeyRef.current !== annotationKey) {
         loadedAnnotationKeyRef.current = annotationKey;
-        setAnnotations(reconstructedAnnotations);
+        const documentChanged = annotationFileUrlRef.current !== fileUrl;
+        const manualAnnotations = documentChanged
+          ? []
+          : userAnnotationsRef.current.filter(
+              (annotation) =>
+                !generatedAnnotationIdsRef.current.has(annotation.id),
+            );
+        generatedAnnotationIdsRef.current = new Set(
+          reconstructedAnnotations.map((annotation) => annotation.id),
+        );
+        annotationFileUrlRef.current = fileUrl;
+        setAnnotations(
+          [...reconstructedAnnotations, ...manualAnnotations],
+          documentChanged,
+        );
       }
     },
     [annotations, enableOcr, fileUrl, ocr.classifications, ocr.documentHash, ocr.results, scale, setAnnotations],
@@ -1215,6 +1316,7 @@ export default function PdfTagViewer({
 
       setSelectedParagraph(paragraphSelection);
       setSelectedAnnotationId(null);
+      selectedRangeRef.current = selection.getRangeAt(0).cloneRange();
 
       const existingAnnotation = annotationState.userAnnotations.find(
         (annotation) =>
@@ -1274,9 +1376,25 @@ export default function PdfTagViewer({
         }
         setSelectedParagraph(null);
         setToolbarAnchor(null);
+        selectedRangeRef.current = null;
         // Clear browser selection
         window.getSelection()?.removeAllRanges();
       } else {
+        const restoreSelectedRange = () => {
+          const selection = window.getSelection();
+          const range = selectedRangeRef.current;
+          if (
+            !selection ||
+            !range ||
+            !range.startContainer.isConnected ||
+            !range.endContainer.isConnected
+          ) {
+            return;
+          }
+          selection.removeAllRanges();
+          selection.addRange(range);
+        };
+
         // Assign/change annotation type
         const annotationType = action as any;
 
@@ -1286,10 +1404,10 @@ export default function PdfTagViewer({
             selectedAnnotationId,
             annotationType,
           );
-          // Clear selection and hide toolbar after update
+          // Hide the toolbar but keep the selected text range.
           setSelectedParagraph(null);
           setToolbarAnchor(null);
-          window.getSelection()?.removeAllRanges();
+          restoreSelectedRange();
         } else {
           // Create new annotation
           const annotation = annotationState.addAnnotation(
@@ -1308,10 +1426,10 @@ export default function PdfTagViewer({
             paragraph.selectionRects,
           );
           setSelectedAnnotationId(annotation.id);
-          // Clear selection and hide toolbar after creation
+          // Hide the toolbar but keep the selected text range.
           setSelectedParagraph(null);
           setToolbarAnchor(null);
-          window.getSelection()?.removeAllRanges();
+          restoreSelectedRange();
         }
       }
     },
@@ -1325,6 +1443,7 @@ export default function PdfTagViewer({
     setSelectedParagraph(null);
     setSelectedAnnotationId(null);
     setToolbarAnchor(null);
+    selectedRangeRef.current = null;
   }, [toolbarAnchor]);
 
   useEffect(() => {
@@ -1571,6 +1690,7 @@ export default function PdfTagViewer({
                                   text: annotation.text,
                                   rect: annotation.rect,
                                 });
+                                selectedRangeRef.current = null;
 
                                 const targetRect =
                                   event?.currentTarget?.getBoundingClientRect?.();

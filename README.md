@@ -60,3 +60,14 @@ data.
 The English `eng.traineddata.gz` model is included in this package's `dist/tessdata` public
 assets and served from `/tessdata/` by default. Applications using additional languages must
 provide matching self-hosted `.traineddata.gz` assets and set `ocrOptions.languagePath`.
+
+If the host application uses Vite, exclude Scribe.js from dependency optimization so its
+module-relative font assets resolve from the installed package:
+
+```ts
+export default defineConfig({
+  optimizeDeps: {
+    exclude: ['scribe.js-ocr'],
+  },
+});
+```
