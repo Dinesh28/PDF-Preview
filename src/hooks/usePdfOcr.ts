@@ -56,6 +56,8 @@ export function usePdfOcr({
   const processingRef = useRef<Set<number>>(new Set());
   const requiredRef = useRef<Set<number>>(new Set());
   const resultsRef = useRef<Record<number, OcrPageResult>>({});
+  const statusesRef = useRef(statuses);
+  statusesRef.current = statuses;
 
   const configRef = useRef<ScribeOcrConfig>({
     languages: options?.languages ?? ['eng'],
@@ -99,18 +101,34 @@ export function usePdfOcr({
     onProgress?.(next);
   }, [onProgress, pdfDoc]);
 
+  const setPageStatus = useCallback((pageNumber: number, status: OcrPageStatus) => {
+    const nextStatuses = {
+      ...statusesRef.current,
+      [pageNumber]: status,
+    };
+    statusesRef.current = nextStatuses;
+    setStatuses((previous) => ({
+      ...previous,
+      [pageNumber]: status,
+    }));
+    publishProgress(requiredRef.current, nextStatuses);
+  }, [publishProgress]);
+
   const processPage = useCallback(async (pageNumber: number, hash: string) => {
-    if (!pdfDoc || processingRef.current.has(pageNumber) || !requiredRef.current.has(pageNumber)) {
+    if (
+      !pdfDoc ||
+      processingRef.current.has(pageNumber) ||
+      !requiredRef.current.has(pageNumber) ||
+      resultsRef.current[pageNumber] ||
+      statusesRef.current[pageNumber] === 'COMPLETED' ||
+      statusesRef.current[pageNumber] === 'LOW_CONFIDENCE'
+    ) {
       return;
     }
     processingRef.current.add(pageNumber);
     const config = configRef.current;
 
-    setStatuses((previous) => {
-      const next = { ...previous, [pageNumber]: 'PROCESSING' as OcrPageStatus };
-      publishProgress(requiredRef.current, next);
-      return next;
-    });
+    setPageStatus(pageNumber, 'PROCESSING');
 
     try {
       const cached = options?.enableCache === false
@@ -139,32 +157,26 @@ export function usePdfOcr({
       if (abortRef.current?.signal.aborted) return;
       resultsRef.current = { ...resultsRef.current, [pageNumber]: result };
       setResults(resultsRef.current);
-      setStatuses((previous) => {
-        const next = {
-          ...previous,
-          [pageNumber]: result.status === 'LOW_CONFIDENCE'
-            ? 'LOW_CONFIDENCE' as OcrPageStatus
-            : 'COMPLETED' as OcrPageStatus,
-        };
-        publishProgress(requiredRef.current, next);
-        return next;
-      });
+      setPageStatus(
+        pageNumber,
+        result.status === 'LOW_CONFIDENCE' ? 'LOW_CONFIDENCE' : 'COMPLETED',
+      );
     } catch (error) {
       if (error instanceof DOMException && error.name === 'AbortError') {
+        statusesRef.current = {
+          ...statusesRef.current,
+          [pageNumber]: 'CANCELLED',
+        };
         setStatuses((previous) => ({ ...previous, [pageNumber]: 'CANCELLED' }));
         return;
       }
       const ocrError = error instanceof Error ? error : new Error(String(error));
-      setStatuses((previous) => {
-        const next = { ...previous, [pageNumber]: 'FAILED' as OcrPageStatus };
-        publishProgress(requiredRef.current, next);
-        return next;
-      });
+      setPageStatus(pageNumber, 'FAILED');
       onError?.(ocrError, pageNumber);
     } finally {
       processingRef.current.delete(pageNumber);
     }
-  }, [onError, options?.enableCache, options?.tenantId, pdfDoc, publishProgress]);
+  }, [onError, options?.enableCache, options?.tenantId, pdfDoc, setPageStatus]);
 
   const processPages = useCallback(async (pageNumbers: number[]) => {
     if (!enabled || !pdfDoc || !documentHash) return;
@@ -179,17 +191,18 @@ export function usePdfOcr({
         ),
     );
     const remaining = Array.from(requiredRef.current).filter((pageNumber) =>
-      statuses[pageNumber] !== 'COMPLETED' &&
-      statuses[pageNumber] !== 'LOW_CONFIDENCE',
+      statusesRef.current[pageNumber] !== 'COMPLETED' &&
+      statusesRef.current[pageNumber] !== 'LOW_CONFIDENCE',
     );
     if (remaining.length === 0) onComplete?.();
-  }, [documentHash, enabled, onComplete, onStart, pdfDoc, processPage, statuses]);
+  }, [documentHash, enabled, onComplete, onStart, pdfDoc, processPage]);
 
   useEffect(() => {
     if (!enabled || !pdfDoc || !fileUrl) {
       setDocumentHash('');
       setClassifications({});
       setStatuses({});
+      statusesRef.current = {};
       setResults({});
       resultsRef.current = {};
       requiredRef.current.clear();
@@ -261,6 +274,7 @@ export function usePdfOcr({
         requiredRef.current = required;
         setClassifications(nextClassifications);
         setStatuses(nextStatuses);
+        statusesRef.current = nextStatuses;
         setResults(resultsRef.current);
         publishProgress(required, nextStatuses);
       } catch (error) {
